@@ -4,6 +4,7 @@ __pycache__/
 node_modules/
 .pnpm-store/
 .cache/
+app/favicon.svg
 
 # Local archive of material not needed to build/run the app
 .archive/
