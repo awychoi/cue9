@@ -9,7 +9,7 @@ extern "C" {
 
 typedef struct cue9_ambient cue9_ambient;
 
-/* page: 1 = clock, 2 = weather. */
+/* page: 1 = clock, 2 = weather, 3 = ultra (hands only). */
 cue9_ambient *cue9_ambient_create(void);
 void cue9_ambient_destroy(cue9_ambient *ambient);
 

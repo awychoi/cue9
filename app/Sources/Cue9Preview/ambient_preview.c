@@ -42,7 +42,8 @@ int cue9_ambient_render(cue9_ambient *ambient, int page,
                         float t, uint16_t *out, int out_len)
 {
     if (ambient == NULL || out == NULL || out_len < R_W * R_H) return R_ERR_PARAM;
-    if (page != AMB_PAGE_CLOCK && page != AMB_PAGE_WEATHER) return R_ERR_PARAM;
+    if (page != AMB_PAGE_CLOCK && page != AMB_PAGE_WEATHER
+        && page != AMB_PAGE_ULTRA) return R_ERR_PARAM;
 
     amb_clock clk;
     amb_clock_default(&clk);
@@ -71,11 +72,13 @@ int cue9_ambient_render(cue9_ambient *ambient, int page,
             status, (r_rgb){ status_r, status_g, status_b },
             AMB_PAGE_CLOCK, t
         );
-    } else {
+    } else if (page == AMB_PAGE_WEATHER) {
         amb_weather_frame(
             &ambient->dl, weather.valid ? &weather : NULL,
             AMB_PAGE_WEATHER, t
         );
+    } else {
+        amb_ultra_frame(&ambient->dl, &clk, have_time != 0);
     }
 
     r_target target = {

@@ -9,6 +9,7 @@
 
 static const r_rgb C_BG_CLOCK   = { 8, 17, 31 };
 static const r_rgb C_BG_WEATHER = { 9, 21, 38 };
+static const r_rgb C_BG_ULTRA   = { 0, 0, 0 };
 static const r_rgb C_CYAN       = { 100, 224, 236 };
 static const r_rgb C_INK        = { 232, 243, 255 };
 static const r_rgb C_BLUE       = { 124, 170, 255 };
@@ -17,6 +18,10 @@ static const r_rgb C_DIM        = { 50, 68, 94 };
 static const r_rgb C_TRACK      = { 27, 48, 74 };
 static const r_rgb C_SUN        = { 242, 209, 143 };
 static const r_rgb C_CLOUD      = { 212, 232, 255 };
+/* Ultra hands are read against a dimmed backlight, so they stay a soft
+ * blue-white rather than the clock page's white. */
+static const r_rgb C_HAND_MIN   = { 206, 219, 235 };
+static const r_rgb C_HAND_HOUR  = { 148, 164, 184 };
 
 /* Howard Hinnant's civil-from-days: days since 1970-01-01 -> Y/M/D. */
 static void civil_from_days(int64_t z, int *y, int *m, int *d)
@@ -78,6 +83,18 @@ static void clock_ticks(r_dl *dl, int sec)
   }
 }
 
+/* turns: 0 = 12 o'clock, 0.25 = 3 o'clock (clockwise). */
+static void ultra_hand(r_dl *dl, float turns, float len, float width, r_rgb ink)
+{
+  float a = turns * 2.0f * PI_F - PI_F / 2.0f;
+  float xy[4] = {
+    180.0f, 180.0f,
+    180.0f + cosf(a) * len, 180.0f + sinf(a) * len,
+  };
+  r_set_color(dl, ink);
+  r_stroke_poly(dl, xy, 2, width, false);
+}
+
 int amb_clock_frame(r_dl *dl, const amb_clock *clk, bool have_time,
                     const amb_wx *wx, const char *status, r_rgb status_ink,
                     int page, float t)
@@ -134,6 +151,32 @@ int amb_clock_frame(r_dl *dl, const amb_clock *clk, bool have_time,
   r_text(dl, R_FONT_14, line, 180.0f, 238.0f, R_ALIGN_C, 0);
 
   page_dots(dl, page);
+  return dl->ncmd;
+}
+
+int amb_ultra_frame(r_dl *dl, const amb_clock *clk, bool have_time)
+{
+  r_load_identity(dl);
+  r_set_alpha(dl, 255);
+  r_set_glow(dl, 0);
+  set_bg(dl, C_BG_ULTRA);
+  if (!have_time) return dl->ncmd;
+
+  int64_t local = clk->local_epoch;
+  int64_t days = local >= 0 ? local / 86400 : (local - 86399) / 86400;
+  int secs = (int)(local - days * 86400);
+  int hh = secs / 3600, mm = (secs / 60) % 60;
+
+  float minute_turns = (float)mm / 60.0f;
+  float hour_turns = ((float)(hh % 12) + minute_turns) / 12.0f;
+
+  /* No ticks, text, dots or glow: two hands and their pivot. The screen is
+   * cleared to black before this list is replayed, so the panel stays dark. */
+  ultra_hand(dl, hour_turns, 88.0f, 9.0f, C_HAND_HOUR);
+  ultra_hand(dl, minute_turns, 126.0f, 6.0f, C_HAND_MIN);
+  r_set_color(dl, C_HAND_MIN);
+  r_fill_ellipse(dl, 180.0f, 180.0f, 5.0f, 5.0f);
+
   return dl->ncmd;
 }
 
@@ -255,7 +298,9 @@ int amb_weather_frame(r_dl *dl, const amb_wx *wx, int page, float t)
 
 r_rgb amb_page_bg(int page)
 {
-  return page == AMB_PAGE_WEATHER ? C_BG_WEATHER : C_BG_CLOCK;
+  if (page == AMB_PAGE_WEATHER) return C_BG_WEATHER;
+  if (page == AMB_PAGE_ULTRA) return C_BG_ULTRA;
+  return C_BG_CLOCK;
 }
 
 void amb_clock_default(amb_clock *c)

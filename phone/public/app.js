@@ -228,8 +228,8 @@ function metaOf(request) {
 function renderEmpty() {
   main.replaceChildren(el('div', { class: 'empty' },
     el('div', { class: 'face' }, markSvg()),
-    el('h1', null, 'Nothing needs you.'),
-    el('p', null, 'When DSH needs approval, it will show up here — full command, full question, answer on your phone.')))
+    el('h1', null, 'All caught up.'),
+    el('p', null, 'Approvals and questions show up here.')))
 }
 
 async function pair() {

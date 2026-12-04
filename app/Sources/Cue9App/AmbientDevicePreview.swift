@@ -6,6 +6,7 @@ import Foundation
 enum AmbientPage: Int {
     case clock = 1
     case weather = 2
+    case ultra = 3
 }
 
 struct DeviceWeather: Equatable {
@@ -113,6 +114,18 @@ enum AmbientPageRenderer {
 
         guard result == 0 else { return nil }
         return cgImage(from: pixels)
+    }
+
+    /// The dim hands-only page. Status and weather do not reach the renderer.
+    static func ultra(timeZone: TimeZone, date: Date = Date()) -> CGImage? {
+        render(
+            page: .ultra,
+            timeZone: timeZone,
+            clock24: false,
+            weather: nil,
+            status: AmbientStatus(label: "", color: RGB(r: 0, g: 0, b: 0)),
+            date: date
+        )
     }
 
     private static func cgImage(from pixels: [UInt16]) -> CGImage? {

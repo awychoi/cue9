@@ -1,4 +1,4 @@
-/* ambient.h - the clock and weather pages, host/device buildable.
+/* ambient.h - the clock, weather, and ultra pages, host/device buildable.
  *
  * These are not Pip faces: they are full-screen pages with their own palettes,
  * fed by the Pi's TIME and WX lines. The scene draws into the same r_dl as
@@ -19,7 +19,12 @@
 extern "C" {
 #endif
 
-enum { AMB_PAGE_LIVE = 0, AMB_PAGE_CLOCK = 1, AMB_PAGE_WEATHER = 2 };
+enum {
+  AMB_PAGE_LIVE = 0,
+  AMB_PAGE_CLOCK = 1,
+  AMB_PAGE_WEATHER = 2,
+  AMB_PAGE_ULTRA = 3,   /* long quiet: black face, hands only */
+};
 
 enum { AMB_SUNNY = 0, AMB_PARTLY, AMB_RAIN, AMB_SNOW };
 
@@ -44,6 +49,11 @@ int amb_clock_frame(r_dl *dl, const amb_clock *clk, bool have_time,
                     const amb_wx *wx, const char *status, r_rgb status_ink,
                     int page, float t);
 int amb_weather_frame(r_dl *dl, const amb_wx *wx, int page, float t);
+
+/* The long-quiet page: black background, an hour and a minute hand, nothing
+ * else. It is drawn at most once a minute; the caller keeps the backlight low
+ * and skips frames while the minute has not changed. */
+int amb_ultra_frame(r_dl *dl, const amb_clock *clk, bool have_time);
 
 /* The page's clear colour, so the pipeline can clear before the first frame. */
 r_rgb amb_page_bg(int page);

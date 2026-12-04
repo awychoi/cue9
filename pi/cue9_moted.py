@@ -60,6 +60,8 @@ AMBIENT_DEFAULTS = {
     "units": "auto",       # auto | celsius | fahrenheit
     "clock": 12,           # 12 or 24
     "timezone": "",        # IANA name; empty = the Pi's own zone
+    "ultra_minutes": 10,   # quiet minutes before the dim hands-only face; 0 = off
+    "ultra_brightness": 8, # percent backlight while ultra is showing
     "time_seconds": 15.0,  # TIME cadence while the mote is connected
     "weather_seconds": 900.0,
 }
@@ -118,6 +120,14 @@ class Ambient:
             self.clock = 24 if int(cfg.get("clock", 12)) == 24 else 12
         except (TypeError, ValueError):
             self.clock = 12
+        try:
+            self.ultra_minutes = max(0, min(180, int(cfg.get("ultra_minutes", 10))))
+        except (TypeError, ValueError):
+            self.ultra_minutes = 10
+        try:
+            self.ultra_brightness = max(1, min(100, int(cfg.get("ultra_brightness", 8))))
+        except (TypeError, ValueError):
+            self.ultra_brightness = 8
         self.force_time = False
         self.force_weather = False
         self.wx_line = None
@@ -155,7 +165,8 @@ class Ambient:
 
     def _time_line(self) -> str:
         now = time.time()
-        return f"TIME {int(now)} {self._offset_minutes()} {self.clock}"
+        return (f"TIME {int(now)} {self._offset_minutes()} {self.clock}"
+                f" {self.ultra_minutes} {self.ultra_brightness}")
 
     def _time_loop(self) -> None:
         interval = max(5.0, float(self.cfg.get("time_seconds") or 15.0))
@@ -199,6 +210,8 @@ class Ambient:
                 "lon": self.lon,
                 "units": self.units,
                 "clock": self.clock,
+                "ultra_minutes": self.ultra_minutes,
+                "ultra_brightness": self.ultra_brightness,
                 "time_seconds": self.cfg.get("time_seconds", 15.0),
                 "weather_seconds": self.cfg.get("weather_seconds", 900.0),
             }
@@ -250,6 +263,22 @@ class Ambient:
                 if clock not in (12, 24):
                     raise ValueError("clock must be 12 or 24")
                 self.clock = clock
+            if "ultra_minutes" in payload:
+                try:
+                    ultra = int(payload["ultra_minutes"])
+                except (TypeError, ValueError):
+                    raise ValueError("ultra_minutes must be a whole number")
+                if ultra < 0 or ultra > 180:
+                    raise ValueError("ultra_minutes must be between 0 and 180")
+                self.ultra_minutes = ultra
+            if "ultra_brightness" in payload:
+                try:
+                    brightness = int(payload["ultra_brightness"])
+                except (TypeError, ValueError):
+                    raise ValueError("ultra_brightness must be a whole number")
+                if brightness < 1 or brightness > 100:
+                    raise ValueError("ultra_brightness must be between 1 and 100")
+                self.ultra_brightness = brightness
         self.force_time = True
         self.force_weather = True
 

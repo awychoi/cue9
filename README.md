@@ -20,7 +20,7 @@ cue9 shows what DeepSeek Harness is doing on the companion’s round screen. App
 
 - **Now** — the live face, what DeepSeek is doing, and a short local history. Try a face without changing anything.
 - **Faces** — choose which faces each moment can use, paint them, and show one on cue9.
-- **Clock & Weather** — the companion’s two pages, previewed as they appear on the device. Set the city, timezone, units, and clock format.
+- **Clock & Weather** — the companion’s two pages, previewed as they appear on the device. Set the city, timezone, units, clock format, and how long a quiet spell should run before the dim hands-only ultra face, and how dim it is.
 - **Connect** — the DeepSeek add-on, the USB or Wi-Fi link, phone approvals, and keeping this Mac awake.
 - **Device** — shake and stroke reactions, a software reinstall, and advanced settings.
 

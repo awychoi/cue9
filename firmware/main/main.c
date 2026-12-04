@@ -18,6 +18,7 @@
 #include "driver/i2c_master.h"
 #include "driver/spi_master.h"
 #include "driver/usb_serial_jtag.h"
+#include "driver/ledc.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
 #include "esp_lcd_st77916.h"
@@ -27,6 +28,7 @@
 #include "esp_system.h"
 #include "esp_sleep.h"
 #include "esp_log.h"
+#include "esp_partition.h"
 
 #include "raster.h"
 #include "pip_scene.h"
@@ -51,6 +53,15 @@
 #define PIN_BL     44
 #define PIN_PWR     9
 #define PIN_TE      8   /* LCD_TE on the core board; ST77916 tearing-effect output */
+
+/* Long-quiet power save. The Pi sends the threshold on the TIME line; 0 turns
+ * the mode off. While it is on, only the minute boundary causes a redraw. */
+#define ULTRA_DEFAULT_MIN 10
+#define ULTRA_MAX_MIN     180
+#define ULTRA_BL_PCT      8     /* default backlight duty in ultra; host can change */
+#define ULTRA_BL_MIN      1
+#define ULTRA_BL_MAX      100
+#define ULTRA_LOOP_US     250000LL
 
 #include "vendor_init.h"
 
@@ -119,6 +130,7 @@ typedef struct {
     int current_ma;       /* signed; positive = charging */
     int voltage_mv;
     uint16_t status;      /* BatteryStatus() */
+    float temp_c;         /* BQ27220 temperature, °C */
     bool charging;        /* current above threshold, debounced, not full */
     bool full;            /* FC flag, or 99 % and no current */
     bool valid;
@@ -127,6 +139,115 @@ typedef struct {
 
 static gauge_state s_gauge;
 static portMUX_TYPE s_gauge_mux = portMUX_INITIALIZER_UNLOCKED;
+
+/* GPCCEDV capture: CSV ON appends one row every 2 s to the csvlog partition.
+ * The log survives a reset, so the cell can drain with USB disconnected. */
+static volatile bool s_csv;
+static volatile int64_t s_csv_start_us;
+static volatile bool s_csv_dumping;
+static const esp_partition_t *s_csv_part;
+static size_t s_csv_off;
+
+static const esp_partition_t *csv_partition(void)
+{
+    if (s_csv_part == NULL) {
+        s_csv_part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA,
+                                              (esp_partition_subtype_t)0x41,
+                                              "csvlog");
+    }
+    return s_csv_part;
+}
+
+static bool csv_start(void)
+{
+    const esp_partition_t *p = csv_partition();
+    if (p == NULL) {
+        ESP_LOGE(TAG, "csvlog partition missing");
+        return false;
+    }
+    s_csv = false;
+    for (size_t off = 0; off < p->size; off += 0x10000) {
+        esp_err_t e = esp_partition_erase_range(p, off, 0x10000);
+        if (e != ESP_OK) {
+            ESP_LOGE(TAG, "csv erase at 0x%x failed: %s", (unsigned)off,
+                     esp_err_to_name(e));
+            return false;
+        }
+        vTaskDelay(pdMS_TO_TICKS(5));
+    }
+    s_csv_off = 0;
+    s_csv_start_us = esp_timer_get_time();
+    s_csv = true;
+    return true;
+}
+
+static void csv_write(int voltage, int current, float temp)
+{
+    if (!s_csv) return;
+    const esp_partition_t *p = csv_partition();
+    if (p == NULL) {
+        s_csv = false;
+        return;
+    }
+    char line[80];
+    int n = snprintf(line, sizeof(line), "CSV,%lld,%d,%d,%.1f\n",
+                     (long long)((esp_timer_get_time() - s_csv_start_us) / 1000000),
+                     voltage, current, temp);
+    if (n <= 0 || (size_t)n >= sizeof(line) || s_csv_off + (size_t)n > p->size) {
+        ESP_LOGW(TAG, "csv full at %u bytes", (unsigned)s_csv_off);
+        s_csv = false;
+        return;
+    }
+    esp_err_t e = esp_partition_write(p, s_csv_off, line, (size_t)n);
+    if (e != ESP_OK) {
+        ESP_LOGE(TAG, "csv write at %u failed: %s", (unsigned)s_csv_off,
+                 esp_err_to_name(e));
+        s_csv = false;
+        return;
+    }
+    s_csv_off += (size_t)n;
+}
+
+static void csv_dump(void)
+{
+    const esp_partition_t *p = csv_partition();
+    if (p == NULL) {
+        ESP_LOGE(TAG, "csvlog partition missing");
+        return;
+    }
+    s_csv = false;
+    vTaskDelay(pdMS_TO_TICKS(100));
+    s_csv_dumping = true;
+    esp_log_level_set("*", ESP_LOG_NONE);
+    printf("CSV_START\n");
+    fflush(stdout);
+    uint8_t buf[512];
+    bool done = false;
+    for (size_t off = 0; !done && off < p->size; off += sizeof(buf)) {
+        size_t n = p->size - off;
+        if (n > sizeof(buf)) n = sizeof(buf);
+        esp_err_t e = esp_partition_read(p, off, buf, n);
+        if (e != ESP_OK) {
+            ESP_LOGE(TAG, "csv read at 0x%x failed: %s", (unsigned)off,
+                     esp_err_to_name(e));
+            break;
+        }
+        size_t valid = n;
+        for (size_t i = 0; i < n; i++) {
+            if (buf[i] == 0xFF) {
+                valid = i;
+                done = true;
+                break;
+            }
+        }
+        fwrite(buf, 1, valid, stdout);
+    }
+    printf("CSV_END\n");
+    fflush(stdout);
+    esp_log_level_set("*", ESP_LOG_INFO);
+    s_csv_dumping = false;
+}
+
 
 /* One I2C0 master bus for the gauge, touch controller and IMU. The current
  * i2c_master driver serialises its own transactions, so no mutex is needed. */
@@ -148,6 +269,12 @@ static shake_detector s_shake;
 static volatile int64_t s_dizzy_us = DIZZY_DEFAULT_US;
 static volatile int64_t s_happy_us = HAPPY_DEFAULT_US;
 
+/* Minutes of quiet before the ultra face; 0 = off. A TIME or ULTRA line from
+ * the Pi sets it at runtime. */
+static volatile int s_ultra_minutes = ULTRA_DEFAULT_MIN;
+/* Backlight duty while ultra is on, 1..100 %. */
+static volatile int s_ultra_brightness = ULTRA_BL_PCT;
+
 static volatile int64_t s_stroke_us;
 static volatile float s_stroke_x;
 #define STROKE_REFRESH_US 250000LL
@@ -157,6 +284,7 @@ static volatile float s_stroke_x;
 #define CST816_REG_CHIP_ID 0xA7
 #define CST816_REG_DIS_AUTOSLEEP 0xFE
 static volatile int s_touch_nav;   /* +1 next page, -1 previous, 0 none */
+static volatile int64_t s_touch_us; /* any touch down, for waking ultra */
 
 #define BQ27220_ADDR 0x55
 #define REG_TEMPERATURE 0x06
@@ -186,11 +314,18 @@ static bool gauge_plausible(uint16_t soc, uint16_t volt)
 
 static void gauge_update(void)
 {
-    uint16_t soc = 0, cur = 0, volt = 0, status = 0;
+    uint16_t soc = 0, cur = 0, volt = 0, status = 0, temp = 0;
     bool ok = (bq_read16(REG_STATE_OF_CHARGE, &soc) == ESP_OK) &&
               (bq_read16(REG_CURRENT, &cur) == ESP_OK) &&
               (bq_read16(REG_VOLTAGE, &volt) == ESP_OK) &&
-              (bq_read16(REG_BATTERY_STATUS, &status) == ESP_OK);
+              (bq_read16(REG_BATTERY_STATUS, &status) == ESP_OK) &&
+              (bq_read16(REG_TEMPERATURE, &temp) == ESP_OK);
+    /* Temperature is 0.1 K. Reject a dead sensor so a bad row never enters a
+     * GPCCEDV log. The range covers the cell's -40..85 °C operating window. */
+    if (ok && (temp < 2331 || temp > 3581)) {
+        ESP_LOGW(TAG, "gauge reject temp=%u", (unsigned)temp);
+        ok = false;
+    }
     if (ok && !gauge_plausible(soc, volt)) {
         ESP_LOGW(TAG, "gauge reject soc=%d%% %dmV st=0x%04x",
                  (int)soc, (int)volt, (unsigned)status);
@@ -198,6 +333,7 @@ static void gauge_update(void)
     }
     if (ok) {
         int ma = (int)(int16_t)cur;
+        float temp_c = (temp / 10.0f) - 273.15f;
         bool fc = (status & (1u << 9)) != 0;      /* full-charged detected */
         bool dsg = (status & (1u << 0)) != 0;     /* discharging */
         bool full = fc || (soc >= 99 && ma <= 20);
@@ -209,14 +345,23 @@ static void gauge_update(void)
         s_gauge.current_ma = ma;
         s_gauge.voltage_mv = (int)volt;
         s_gauge.status = status;
+        s_gauge.temp_c = temp_c;
         s_gauge.full = full;
         s_gauge.charging = chg_count >= 2;
         s_gauge.valid = true;
         s_gauge.fail_count = 0;
         portEXIT_CRITICAL(&s_gauge_mux);
-        ESP_LOGI(TAG, "gauge soc=%d%% %dmV %+dmA st=0x%04x chg=%d full=%d dsg=%d",
-                 (int)soc, (int)volt, ma, (unsigned)status,
-                 (int)s_gauge.charging, (int)full, (int)dsg);
+        if (!s_csv_dumping) {
+            ESP_LOGI(TAG, "gauge soc=%d%% %dmV %+dmA st=0x%04x temp=%.1fC chg=%d full=%d dsg=%d",
+                     (int)soc, (int)volt, ma, (unsigned)status, temp_c,
+                     (int)s_gauge.charging, (int)full, (int)dsg);
+            if (s_csv) {
+                csv_write((int)volt, ma, temp_c);
+                int64_t elapsed_s = (esp_timer_get_time() - s_csv_start_us) / 1000000;
+                ESP_LOGI(TAG, "CSV,%lld,%d,%d,%.1f", (long long)elapsed_s,
+                         (int)volt, ma, temp_c);
+            }
+        }
     } else {
         uint8_t fails;
         portENTER_CRITICAL(&s_gauge_mux);
@@ -376,6 +521,7 @@ static void touch_task(void *arg)
             if (pts > 0) {
                 if (!down) {
                     down = true;
+                    s_touch_us = now;
                     stroking = false;
                     last_stroke_us = 0;
                     x0 = x1 = x;
@@ -478,6 +624,7 @@ static void gauge_init(void)
  * sleep instead and wake every 30 s to see whether the charger is back. */
 static bool battery_critical(const gauge_state *g)
 {
+    if (s_csv) return false;   /* a capture run must reach its own cutoff */
     if (!g->valid) return false;
     if (g->soc > CRITICAL_SOC) return false;
     /* A healthy pack voltage cannot belong to a flat cell. This rejects a
@@ -485,6 +632,67 @@ static bool battery_critical(const gauge_state *g)
     if (g->voltage_mv > 3800) return false;
     if (g->charging || g->current_ma > 20) return false;
     return true;
+}
+
+/* PIN_BL is a plain GPIO on the board, but LEDC lets the ultra page run the
+ * backlight at a fraction of full duty. Fall back to on/off if PWM setup
+ * fails, so the display never stays dark by accident. */
+#define BL_LEDC_MODE    LEDC_LOW_SPEED_MODE
+#define BL_LEDC_TIMER   LEDC_TIMER_0
+#define BL_LEDC_CHANNEL LEDC_CHANNEL_0
+#define BL_RES          LEDC_TIMER_10_BIT
+#define BL_FULL_DUTY    ((1u << 10) - 1u)
+
+static bool s_bl_pwm;
+
+static esp_err_t backlight_init(void)
+{
+    ledc_timer_config_t timer = {
+        .speed_mode = BL_LEDC_MODE,
+        .duty_resolution = BL_RES,
+        .timer_num = BL_LEDC_TIMER,
+        .freq_hz = 5000,
+        .clk_cfg = LEDC_AUTO_CLK,
+    };
+    esp_err_t e = ledc_timer_config(&timer);
+    if (e != ESP_OK) return e;
+    ledc_channel_config_t ch = {
+        .gpio_num = PIN_BL,
+        .speed_mode = BL_LEDC_MODE,
+        .channel = BL_LEDC_CHANNEL,
+        .intr_type = LEDC_INTR_DISABLE,
+        .timer_sel = BL_LEDC_TIMER,
+        .duty = BL_FULL_DUTY,
+        .hpoint = 0,
+    };
+    e = ledc_channel_config(&ch);
+    if (e == ESP_OK) s_bl_pwm = true;
+    return e;
+}
+
+static void backlight_set_percent(int pct)
+{
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    if (!s_bl_pwm) {
+        gpio_set_level(PIN_BL, pct > 0);
+        return;
+    }
+    uint32_t duty = (uint32_t)(((uint64_t)BL_FULL_DUTY * (uint32_t)pct) / 100u);
+    ledc_set_duty(BL_LEDC_MODE, BL_LEDC_CHANNEL, duty);
+    ledc_update_duty(BL_LEDC_MODE, BL_LEDC_CHANNEL);
+}
+
+static void backlight_off(void)
+{
+    if (s_bl_pwm) {
+        ledc_stop(BL_LEDC_MODE, BL_LEDC_CHANNEL, 0);
+        s_bl_pwm = false;
+        gpio_reset_pin(PIN_BL);
+    }
+    gpio_config_t bl = { .pin_bit_mask = 1ULL << PIN_BL, .mode = GPIO_MODE_OUTPUT };
+    gpio_config(&bl);
+    gpio_set_level(PIN_BL, 0);
 }
 
 static void low_battery_sleep(const gauge_state *g)
@@ -497,9 +705,7 @@ static void low_battery_sleep(const gauge_state *g)
     s_low_batt_sleep = LOW_BATT_MAGIC;
     /* Drop the panel rail and backlight before sleeping: at this SOC the boot
      * load is what turns one reset into a loop. */
-    gpio_config_t bl = { .pin_bit_mask = 1ULL << PIN_BL, .mode = GPIO_MODE_OUTPUT };
-    gpio_config(&bl);
-    gpio_set_level(PIN_BL, 0);
+    backlight_off();
     gpio_config_t pwr = { .pin_bit_mask = 1ULL << PIN_PWR, .mode = GPIO_MODE_OUTPUT };
     gpio_config(&pwr);
     gpio_set_level(PIN_PWR, 1);
@@ -601,9 +807,14 @@ static void board_power_and_backlight(void)
     gpio_set_level(PIN_PWR, 0);
     vTaskDelay(pdMS_TO_TICKS(20));
 
-    gpio_config_t bl = { .pin_bit_mask = 1ULL << PIN_BL, .mode = GPIO_MODE_OUTPUT };
-    ESP_ERROR_CHECK(gpio_config(&bl));
-    gpio_set_level(PIN_BL, 1);
+    esp_err_t e = backlight_init();
+    if (e != ESP_OK) {
+        ESP_LOGW(TAG, "backlight PWM unavailable: %s; on/off only",
+                 esp_err_to_name(e));
+        gpio_config_t bl = { .pin_bit_mask = 1ULL << PIN_BL, .mode = GPIO_MODE_OUTPUT };
+        ESP_ERROR_CHECK(gpio_config(&bl));
+        gpio_set_level(PIN_BL, 1);
+    }
 }
 
 static void panel_init(void)
@@ -776,13 +987,25 @@ static bool parse_ll(const char **pp, long long *out)
 static void handle_time(char *args)
 {
     const char *p = args;
-    long long epoch = 0, off = 0, fmt = 12;
+    long long epoch = 0, off = 0, fmt = 12, ultra = -1, brightness = -1;
     if (!parse_ll(&p, &epoch) || !parse_ll(&p, &off)) {
         ESP_LOGW(TAG, "bad time line");
         return;
     }
     if (!parse_ll(&p, &fmt)) fmt = 12;
     if (fmt != 24) fmt = 12;
+    /* Optional fields: the app's ultra threshold in minutes and its backlight
+     * percentage. An older Pi omits them and leaves the current values alone. */
+    if (parse_ll(&p, &ultra)) {
+        if (ultra < 0) ultra = 0;
+        if (ultra > ULTRA_MAX_MIN) ultra = ULTRA_MAX_MIN;
+        s_ultra_minutes = (int)ultra;
+    }
+    if (parse_ll(&p, &brightness)) {
+        if (brightness < ULTRA_BL_MIN) brightness = ULTRA_BL_MIN;
+        if (brightness > ULTRA_BL_MAX) brightness = ULTRA_BL_MAX;
+        s_ultra_brightness = (int)brightness;
+    }
     int64_t now = esp_timer_get_time();
     portENTER_CRITICAL(&s_amb_mux);
     s_time_epoch = (int64_t)epoch;
@@ -794,7 +1017,8 @@ static void handle_time(char *args)
     static int64_t last_log;
     if (now - last_log > 60000000LL) {
         last_log = now;
-        ESP_LOGI(TAG, "time %lld tz=%lld fmt=%lld", epoch, off, fmt);
+        ESP_LOGI(TAG, "time %lld tz=%lld fmt=%lld ultra=%d bl=%d", epoch, off,
+                 fmt, s_ultra_minutes, s_ultra_brightness);
     }
 }
 
@@ -976,6 +1200,23 @@ const char *cue9_handle_line(char *line)
             s_page_cmd_seq++;
             ESP_LOGI(TAG, "cmd page=%d", v);
         }
+    } else if (strncmp(line, "ULTRA ", 6) == 0) {
+        const char *up = line + 6;
+        long long mins = 0, pct = -1;
+        if (!parse_ll(&up, &mins)) {
+            ESP_LOGW(TAG, "cmd bad ultra");
+        } else {
+            if (mins < 0) mins = 0;
+            if (mins > ULTRA_MAX_MIN) mins = ULTRA_MAX_MIN;
+            s_ultra_minutes = (int)mins;
+            if (parse_ll(&up, &pct)) {
+                if (pct < ULTRA_BL_MIN) pct = ULTRA_BL_MIN;
+                if (pct > ULTRA_BL_MAX) pct = ULTRA_BL_MAX;
+                s_ultra_brightness = (int)pct;
+            }
+            ESP_LOGI(TAG, "cmd ultra=%d min bl=%d%%", s_ultra_minutes,
+                     s_ultra_brightness);
+        }
     } else if (strncmp(line, "AGENTS ", 7) == 0) {
         int v = atoi(line + 7);
         if (v < 0) v = 0;
@@ -1022,6 +1263,30 @@ const char *cue9_handle_line(char *line)
         }
     } else if (strcmp(line, "ALIVE") == 0) {
         /* heartbeat only; the timestamp was advanced above */
+    } else if (strcmp(line, "CSV DUMP") == 0) {
+        csv_dump();
+    } else if (strncmp(line, "CSV", 3) == 0) {
+        const char *arg = line + 3;
+        while (*arg == ' ') arg++;
+        bool on;
+        if (*arg == 0) {
+            on = !s_csv;
+        } else if (strcmp(arg, "ON") == 0) {
+            on = true;
+        } else if (strcmp(arg, "OFF") == 0) {
+            on = false;
+        } else {
+            ESP_LOGW(TAG, "cmd bad csv %s", arg);
+            return NULL;
+        }
+        if (on) {
+            if (csv_start()) ESP_LOGI(TAG, "CSV_START");
+            else ESP_LOGW(TAG, "csv start failed");
+        } else {
+            s_csv = false;
+            ESP_LOGI(TAG, "CSV_END");
+        }
+        ESP_LOGI(TAG, "cmd csv=%d", (int)on);
     } else if (strcmp(line, "PING") == 0) {
         return "PONG";
     } else {
@@ -1131,16 +1396,21 @@ static void build_worker(void *arg)
             amb_wx_get(&wx);
             amb_clock_frame(&s_dl, &clk, have, &wx, state_status_label(s_build_state),
                             state_status_ink(s_build_state), AMB_PAGE_CLOCK, anim_t);
+        } else if (s_build_page == AMB_PAGE_ULTRA) {
+            amb_clock clk;
+            bool have = amb_clock_now(&clk);
+            amb_ultra_frame(&s_dl, &clk, have);
         } else {
             amb_wx wx;
             amb_wx_get(&wx);
             amb_weather_frame(&s_dl, &wx, AMB_PAGE_WEATHER, anim_t);
         }
-        gauge_state g;
-        gauge_get(&g);
         /* The clock's ring owns the top edge, so its battery sits inside the
-         * ring. Weather's city label owns that space, so it goes bare. */
-        if (s_build_page != AMB_PAGE_WEATHER) {
+         * ring. Weather's city label owns that space, so it goes bare. Ultra
+         * shows nothing but the hands. */
+        if (s_build_page != AMB_PAGE_WEATHER && s_build_page != AMB_PAGE_ULTRA) {
+            gauge_state g;
+            gauge_get(&g);
             draw_battery(&s_dl, &g, s_build_page == AMB_PAGE_CLOCK ? 44.0f : 22.0f);
         }
         s_build_us = esp_timer_get_time() - a;
@@ -1282,6 +1552,16 @@ void app_main(void)
     const char *last_clock_label = NULL;
     int64_t quiet_since = 0;
     uint32_t page_cmd_seen = 0;
+    /* Ultra power save: the page itself is the state, so the backlight and
+     * frame pacing follow it. inactive_since restarts on user input so a tap
+     * does not immediately dim the screen again. */
+    int ultra_resume_page = AMB_PAGE_CLOCK;
+    int ultra_minute = -1;
+    int ultra_draw = 0;
+    bool ultra_was = false;
+    int ultra_bl_seen = -1;
+    bool was_inactive = false;
+    int64_t inactive_since = 0;
     /* Sensor reactions (shake -> dizzy, stroke -> happy) take over the page. */
     int reaction_state = -1;
     int64_t reaction_start = 0;
@@ -1289,6 +1569,7 @@ void app_main(void)
     int reaction_page = AMB_PAGE_LIVE;
     int64_t shake_seen = 0;
     int64_t stroke_seen = 0;
+    int64_t touch_seen = 0;
     int64_t acc_render = 0, acc_clear = 0, acc_flush = 0, acc_wait_build = 0;
     int64_t next = esp_timer_get_time();
     int64_t last_frame = next;
@@ -1310,12 +1591,30 @@ void app_main(void)
     wait_build();
 
     while (1) {
-        next += 33333;
+        bool ultra_page = (page == AMB_PAGE_ULTRA);
+        next += ultra_page ? ULTRA_LOOP_US : 33333;
         int64_t now = esp_timer_get_time();
         float dt = (float)(now - last_frame) / 1000000.0f;
         last_frame = now;
         if (dt > 0.10f) dt = 0.10f;
         if (dt < 0.001f) dt = 0.001f;
+
+        /* In ultra only a minute boundary changes the picture. Build and
+         * flush twice around the boundary: the display list is one frame
+         * behind the body, and this keeps that pipeline without redrawing
+         * 15 times a minute. */
+        bool draw_frame = true;
+        if (ultra_page) {
+            amb_clock uclk;
+            int umin = amb_clock_now(&uclk)
+                           ? (int)((uclk.local_epoch / 60) % 1440) : -1;
+            if (umin != ultra_minute) {
+                ultra_minute = umin;
+                ultra_draw = 2;
+            }
+            draw_frame = ultra_draw > 0;
+            if (ultra_draw > 0) ultra_draw--;
+        }
 
         if (now - last_batt_check >= 2000000) {
             last_batt_check = now;
@@ -1353,19 +1652,21 @@ void app_main(void)
             ESP_LOGW(TAG, "no Mac heartbeat; hub");
         }
 
-        r_target target = {
-            .px = s_body,
-            .stride = 360,
-            .win = { .x0 = 0, .y0 = 0, .x1 = 360, .y1 = BODY_ROWS },
-        };
-        uint16_t bg565 = r_rgb565(s_dl.pal.bg);
-        int64_t a = esp_timer_get_time();
-        r_clear(&target, bg565);
-        int64_t a2 = esp_timer_get_time();
-        r_render(&s_dl, &target, NULL, NULL);
-        int64_t b = esp_timer_get_time();
-        acc_clear += a2 - a;
-        acc_render += b - a2;
+        if (draw_frame) {
+            r_target target = {
+                .px = s_body,
+                .stride = 360,
+                .win = { .x0 = 0, .y0 = 0, .x1 = 360, .y1 = BODY_ROWS },
+            };
+            uint16_t bg565 = r_rgb565(s_dl.pal.bg);
+            int64_t a = esp_timer_get_time();
+            r_clear(&target, bg565);
+            int64_t a2 = esp_timer_get_time();
+            r_render(&s_dl, &target, NULL, NULL);
+            int64_t b = esp_timer_get_time();
+            acc_clear += a2 - a;
+            acc_render += b - a2;
+        }
 
         /* Explicit demo tour; otherwise remote hold; otherwise hub. This
          * timeline keeps running under a dizzy overlay. */
@@ -1433,10 +1734,13 @@ void app_main(void)
                 if (urgent_base) {
                     ESP_LOGI(TAG, "shake ignored (urgent)");
                 } else {
-                    if (reaction_state < 0) reaction_page = page;
+                    if (reaction_state < 0) {
+                        reaction_page = (page == AMB_PAGE_ULTRA) ? ultra_resume_page : page;
+                    }
                     reaction_state = PIP_DIZZY;
                     reaction_start = shake;
                     reaction_until = shake + s_dizzy_us;
+                    inactive_since = now;
                     reset = true;
                     ESP_LOGI(TAG, "shake -> dizzy (page %d)", reaction_page);
                 }
@@ -1447,7 +1751,9 @@ void app_main(void)
                 if (urgent_base) {
                     ESP_LOGI(TAG, "stroke ignored (urgent)");
                 } else {
-                    if (reaction_state < 0) reaction_page = page;
+                    if (reaction_state < 0) {
+                        reaction_page = (page == AMB_PAGE_ULTRA) ? ultra_resume_page : page;
+                    }
                     if (reaction_state != PIP_STROKED) {
                         /* A rub interrupts dizzy; the startle does not win here. */
                         reaction_state = PIP_STROKED;
@@ -1455,6 +1761,7 @@ void app_main(void)
                         reset = true;
                     }
                     reaction_until = stroke + s_happy_us;
+                    inactive_since = now;
                     ESP_LOGI(TAG, "stroke -> happy (page %d)", reaction_page);
                 }
             }
@@ -1503,6 +1810,7 @@ void app_main(void)
          * them and stays put: only an approval or question may take the
          * screen. When that cue clears, the page it interrupted comes back. */
         int page_before = page;
+        bool user_paged = false;
         uint32_t page_cmd_now = s_page_cmd_seq;
         if (page_cmd_now != page_cmd_seen) {
             page_cmd_seen = page_cmd_now;
@@ -1510,27 +1818,82 @@ void app_main(void)
                 page = s_page_cmd;
                 auto_done = true;
                 forced_live = false;   /* the user took the page back */
+                user_paged = true;
             }
         }
         int nav = s_touch_nav;
         if (nav != 0) {
             s_touch_nav = 0;
+            /* A swipe on the ultra face wakes the page underneath, then
+             * steps from there, so the page order is not lost. */
+            if (page == AMB_PAGE_ULTRA) page = ultra_resume_page;
             page = (page + nav + 3) % 3;
             auto_done = true;
             forced_live = false;
+            user_paged = true;
+        }
+        int64_t touch = s_touch_us;
+        bool touched = (touch != 0 && touch != touch_seen
+                        && now - touch < 2000000LL);
+        if (touched) {
+            touch_seen = touch;
+            inactive_since = now;   /* a tap is a person, not agent work */
         }
         bool quiet = (base_ns == PIP_SLEEP || base_ns == PIP_HUB);
-        if (quiet && !was_quiet) {
+        bool quiet_started = quiet && !was_quiet;
+        if (quiet_started) {
             quiet_since = now;
-            auto_done = false;
+            /* Do not let the clock page arm under the ultra face; the exit
+             * paths set this themselves. */
+            if (page != AMB_PAGE_ULTRA) auto_done = false;
         }
         if (!quiet) quiet_since = 0;
         was_quiet = quiet;
-        if (quiet && !auto_done && !forced_live && quiet_since != 0
-            && now - quiet_since >= 60000000LL) {
+        if (quiet && !auto_done && !forced_live && page != AMB_PAGE_ULTRA
+            && quiet_since != 0 && now - quiet_since >= 60000000LL) {
             page = AMB_PAGE_CLOCK;
             auto_done = true;
             ESP_LOGI(TAG, "auto clock after 60s quiet");
+        }
+
+        /* Ultra is a separate timer from the clock. The plugin's idle face
+         * already means no agent work, so the timer starts there rather than
+         * waiting for its later sleep state. An approval, an active state, a
+         * user gesture, or turning the mode off leaves it at once. */
+        bool inactive = (base_ns == PIP_IDLE || base_ns == PIP_SLEEP
+                         || base_ns == PIP_HUB);
+        bool inactive_started = inactive && !was_inactive;
+        if (!inactive) {
+            inactive_since = 0;
+        } else if (inactive_started) {
+            inactive_since = now;
+        } else if (inactive_since == 0) {
+            inactive_since = now;
+        }
+        was_inactive = inactive;
+        if (user_paged || touched) inactive_since = now;
+
+        long long ultra_us = (long long)s_ultra_minutes * 60000000LL;
+        if (page == AMB_PAGE_ULTRA) {
+            if (!inactive || s_ultra_minutes == 0 || touched) {
+                page = ultra_resume_page;
+                auto_done = true;   /* keep the page the user wakes to */
+                ultra_draw = 0;
+                ultra_minute = -1;
+                ESP_LOGI(TAG, "ultra off (%s)",
+                         !inactive ? "activity" : touched ? "touch" : "disabled");
+            }
+        } else if (inactive && !forced_live && ultra_us > 0
+                   && inactive_since != 0 && now - inactive_since >= ultra_us) {
+            amb_clock probe;
+            if (amb_clock_now(&probe)) {
+                ultra_resume_page = page;
+                page = AMB_PAGE_ULTRA;
+                auto_done = true;
+                ultra_draw = 0;
+                ultra_minute = -1;   /* the next pass forces the first draw */
+                ESP_LOGI(TAG, "ultra after %d min idle", s_ultra_minutes);
+            }
         }
         bool urgent = urgent_base;
         if (urgent && !was_urgent) {
@@ -1575,30 +1938,42 @@ void app_main(void)
         }
         if (page != page_seen) {
             ESP_LOGI(TAG, "page %d (%s)", page,
-                     page == AMB_PAGE_LIVE ? "live" : page == AMB_PAGE_CLOCK ? "clock" : "weather");
+                     page == AMB_PAGE_LIVE ? "live"
+                     : page == AMB_PAGE_CLOCK ? "clock"
+                     : page == AMB_PAGE_WEATHER ? "weather" : "ultra");
             s_dl.pal.bg = (page == AMB_PAGE_LIVE)
                               ? (s_opt.has_bg ? s_opt.bg : (r_rgb){ 5, 10, 14 })
                               : amb_page_bg(page);
             page_seen = page;
         }
+        bool ultra_now = (page == AMB_PAGE_ULTRA);
+        if (ultra_now != ultra_was
+            || (ultra_now && s_ultra_brightness != ultra_bl_seen)) {
+            ultra_was = ultra_now;
+            ultra_bl_seen = s_ultra_brightness;
+            backlight_set_percent(ultra_now ? ultra_bl_seen : 100);
+            ESP_LOGI(TAG, "backlight %d%%", ultra_now ? ultra_bl_seen : 100);
+        }
 
-        s_opt.stroke = s_stroke_x;
-        s_build_page = page;
-        s_build_state = ns;
-        s_build_t = nt;
-        s_build_dt = dt;
-        s_build_reset = reset;
-        s_build_done = false;
-        xTaskNotifyGive(s_build_task);
+        if (draw_frame) {
+            s_opt.stroke = s_stroke_x;
+            s_build_page = page;
+            s_build_state = ns;
+            s_build_t = nt;
+            s_build_dt = dt;
+            s_build_reset = reset;
+            s_build_done = false;
+            xTaskNotifyGive(s_build_task);
 
-        int64_t f0 = esp_timer_get_time();
-        flush_body();
-        int64_t f1 = esp_timer_get_time();
-        acc_flush += f1 - f0;
+            int64_t f0 = esp_timer_get_time();
+            flush_body();
+            int64_t f1 = esp_timer_get_time();
+            acc_flush += f1 - f0;
 
-        int64_t w0 = esp_timer_get_time();
-        wait_build();
-        acc_wait_build += esp_timer_get_time() - w0;
+            int64_t w0 = esp_timer_get_time();
+            wait_build();
+            acc_wait_build += esp_timer_get_time() - w0;
+        }
 
         state = ns;
         frame++;

@@ -9,6 +9,31 @@ struct AmbientSettings: Codable, Equatable {
     var lon: Double?
     var units: String = "fahrenheit"
     var clock: Int = 12
+    /// Minutes without agent activity before the dim hands-only page. 0 = off.
+    var ultraMinutes: Int = 10
+    /// Backlight percentage while the ultra page is showing.
+    var ultraBrightness: Int = 8
+
+    enum CodingKeys: String, CodingKey {
+        case timezone, city, lat, lon, units, clock, ultraMinutes, ultraBrightness
+    }
+
+    init() {}
+
+    /// Decode old cached settings that predate the ultra fields.
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        timezone = try container.decodeIfPresent(String.self, forKey: .timezone) ?? ""
+        city = try container.decodeIfPresent(String.self, forKey: .city) ?? ""
+        lat = try container.decodeIfPresent(Double.self, forKey: .lat)
+        lon = try container.decodeIfPresent(Double.self, forKey: .lon)
+        units = try container.decodeIfPresent(String.self, forKey: .units) ?? "fahrenheit"
+        clock = try container.decodeIfPresent(Int.self, forKey: .clock) ?? 12
+        let ultra = try container.decodeIfPresent(Int.self, forKey: .ultraMinutes) ?? 10
+        ultraMinutes = min(180, max(0, ultra))
+        let brightness = try container.decodeIfPresent(Int.self, forKey: .ultraBrightness) ?? 8
+        ultraBrightness = min(40, max(1, brightness))
+    }
 
     /// First-run guess: this Mac's zone and formats. Only used until the Pi
     /// answers with its real settings.
@@ -45,6 +70,12 @@ struct AmbientSettings: Codable, Equatable {
         if let clock = snapshot.clock, clock == 24 || clock == 12 {
             settings.clock = clock
         }
+        if let ultra = snapshot.ultraMinutes {
+            settings.ultraMinutes = min(180, max(0, ultra))
+        }
+        if let brightness = snapshot.ultraBrightness {
+            settings.ultraBrightness = min(40, max(1, brightness))
+        }
         return settings
     }
 
@@ -62,11 +93,15 @@ struct AmbientSnapshot: Codable, Equatable {
     var units: String?
     var unitsEffective: String?
     var clock: Int?
+    var ultraMinutes: Int?
+    var ultraBrightness: Int?
 
     enum CodingKeys: String, CodingKey {
         case enabled, timezone, city, lat, lon, units, clock
         case piZone = "pi_zone"
         case unitsEffective = "units_effective"
+        case ultraMinutes = "ultra_minutes"
+        case ultraBrightness = "ultra_brightness"
     }
 }
 
@@ -130,6 +165,8 @@ struct AmbientPiClient {
             "city": settings.city,
             "units": settings.units,
             "clock": settings.clock,
+            "ultra_minutes": settings.ultraMinutes,
+            "ultra_brightness": settings.ultraBrightness,
         ]
         payload["lat"] = settings.lat ?? NSNull()
         payload["lon"] = settings.lon ?? NSNull()

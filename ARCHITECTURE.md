@@ -70,8 +70,12 @@ ingress.
   answering on the phone cancels DSH’s card, so there is no hand-off step.
 - **Pages** — face, clock, weather. Swipe or send `PAGE <0|1|2>`. Attention takes the screen
   temporarily, then restores the page underneath.
+- **Ultra** — after a settable quiet spell (default 10 minutes), the page becomes a black face
+  with hour and minute hands only. The backlight runs at a settable level (default 8%), redraws
+  happen once a minute, and activity, approvals, touch, or shake bring the normal page back. The Pi
+  carries both settings on its `TIME` line and the app edits them under Clock & Weather.
 - **Clock and weather** — the Pi sends `TIME` every 15 s and `WX` every 15 minutes. The app sets
-  timezone, city, units, and clock format.
+  timezone, city, units, clock format, and the ultra threshold.
 
 ## Wireless path
 

@@ -20,7 +20,7 @@ struct ClockWeatherView: View {
             VStack(alignment: .leading, spacing: 20) {
                 PageHeader(
                     title: "Clock & Weather",
-                    subtitle: "Time and weather for cue9's two pages.",
+                    subtitle: "Time, weather, and the quiet ultra face.",
                     trailing: AnyView(statusPill)
                 )
 
@@ -36,6 +36,12 @@ struct ClockWeatherView: View {
                             AmbientWeatherPreview(model: model, page: ambient)
                                 .frame(width: 300)
                             PlaceSettingsCard(page: ambient)
+                                .frame(maxWidth: .infinity)
+                        }
+                        HStack(alignment: .top, spacing: 18) {
+                            AmbientUltraPreview(page: ambient)
+                                .frame(width: 300)
+                            UltraSettingsCard(page: ambient)
                                 .frame(maxWidth: .infinity)
                         }
                         AmbientSaveRow(page: ambient)
@@ -332,6 +338,38 @@ private struct AmbientWeatherPreview: View {
     }
 }
 
+private struct AmbientUltraPreview: View {
+    @ObservedObject var page: AmbientPageModel
+
+    private var zone: TimeZone {
+        TimeZone(identifier: page.settings.timezone)
+            ?? TimeZone(identifier: page.piZone)
+            ?? .current
+    }
+
+    /// A perceptual stand-in for the real backlight: 1–40% maps to a visibly
+    /// dim preview, while keeping enough contrast to read the hands.
+    private var dimOpacity: Double {
+        let pct = min(40, max(1, Double(page.settings.ultraBrightness)))
+        return 0.85 - (pct - 1.0) / 39.0 * 0.70
+    }
+
+    var body: some View {
+        DevicePageCard(title: "Ultra") {
+            TimelineView(.periodic(from: .now, by: 5)) { context in
+                if let image = AmbientPageRenderer.ultra(timeZone: zone, date: context.date) {
+                    ZStack {
+                        DevicePageImage(image: image)
+                        Color.black.opacity(dimOpacity)
+                    }
+                } else {
+                    DevicePagePlaceholder(symbol: "moon")
+                }
+            }
+        }
+    }
+}
+
 private struct DevicePageCard<Content: View>: View {
     let title: String
     @ViewBuilder var content: Content
@@ -450,6 +488,87 @@ private struct ClockSettingsCard: View {
             content()
         }
         .padding(.top, 12)
+    }
+}
+
+private struct UltraSettingsCard: View {
+    @ObservedObject var page: AmbientPageModel
+
+    private var label: String {
+        page.settings.ultraMinutes == 0 ? "Off" : "\(page.settings.ultraMinutes) min"
+    }
+
+    private var brightnessBinding: Binding<Double> {
+        Binding(
+            get: { Double(page.settings.ultraBrightness) },
+            set: { page.settings.ultraBrightness = Int($0.rounded()) }
+        )
+    }
+
+    var body: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 0) {
+                Text("Ultra mode")
+                    .font(Cue9Font.font(15.5, .semibold))
+                    .foregroundStyle(Cue9Theme.ink)
+                Text("A hands-only face for long quiet spells.")
+                    .font(Cue9Font.font(12))
+                    .foregroundStyle(Cue9Theme.muted)
+                    .padding(.top, 4)
+
+                Divider()
+                    .overlay(Cue9Theme.line)
+                    .padding(.top, 14)
+
+                HStack(alignment: .center, spacing: 12) {
+                    Text("Quiet for")
+                        .font(Cue9Font.font(11.5, .medium))
+                        .foregroundStyle(Cue9Theme.ink2)
+                    Spacer(minLength: 12)
+                    Text(label)
+                        .font(Cue9Font.font(11.5, .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(Cue9Theme.ink)
+                    Stepper("", value: $page.settings.ultraMinutes, in: 0...180, step: 5)
+                        .labelsHidden()
+                }
+                .padding(.top, 12)
+
+                Divider()
+                    .overlay(Cue9Theme.line)
+                    .padding(.top, 12)
+
+                HStack(alignment: .center, spacing: 12) {
+                    Text("Backlight")
+                        .font(Cue9Font.font(11.5, .medium))
+                        .foregroundStyle(Cue9Theme.ink2)
+                    Spacer(minLength: 12)
+                    Text("\(page.settings.ultraBrightness)%")
+                        .font(Cue9Font.font(11.5, .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(Cue9Theme.ink)
+                }
+                .padding(.top, 12)
+
+                Slider(value: brightnessBinding, in: 1...40)
+                    .tint(Cue9Theme.orange)
+                    .padding(.top, 2)
+
+                Text("After this long without agent activity, cue9 shows a black face with just the hour and minute hands. The preview approximates the backlight.")
+                    .font(Cue9Font.font(10.5))
+                    .foregroundStyle(Cue9Theme.soft)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 12)
+
+                Text("The backlight runs at the level you choose and the face changes once a minute. Activity, approvals, a touch, or a shake bring the normal page back.")
+                    .font(Cue9Font.font(10.5))
+                    .foregroundStyle(Cue9Theme.soft)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .padding(.top, 6)
+            }
+            .frame(maxWidth: .infinity, minHeight: 248, alignment: .top)
+        }
+        .frame(maxWidth: .infinity, alignment: .top)
     }
 }
 
