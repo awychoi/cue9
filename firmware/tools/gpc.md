@@ -18,9 +18,9 @@ number. This is the capture side. The coefficients come from the GPCCEDV tool.
 
 1. Charge at room temperature to 4.2 V. Do not charge at 0 °C or 50 °C.
 2. Put the cell in the chamber and let it settle for at least 1 hour.
-3. Use a constant-current load. The cue9 ESP32 also draws current, and the
-   gauge logs the total, so keep the screen and Wi-Fi in the same state for
-   every run.
+3. Use a constant-current load. Do not use cue9's own load: the screen and
+   Wi-Fi make it swing between about 70 and 140 mA. Keep the display state
+   fixed if the ESP32's own draw is included.
 
 ## Capture
 
@@ -34,6 +34,9 @@ start and dump the run, so the cell can drain untethered.
 `--start` erases the previous log, starts the capture, and exits. Disconnect
 USB, attach the load, and let it discharge. The log survives a reset or
 brownout.
+
+Check the first few rows before walking away: current must be flat and
+negative, and the temperature must be steady.
 
 After the run, reconnect USB and pull the log:
 

@@ -181,7 +181,7 @@ static bool csv_start(void)
     return true;
 }
 
-static void csv_write(int voltage, int current, float temp)
+static void csv_write(int voltage, int current, float temp, int soc)
 {
     if (!s_csv) return;
     const esp_partition_t *p = csv_partition();
@@ -190,9 +190,9 @@ static void csv_write(int voltage, int current, float temp)
         return;
     }
     char line[80];
-    int n = snprintf(line, sizeof(line), "CSV,%lld,%d,%d,%.1f\n",
+    int n = snprintf(line, sizeof(line), "CSV,%lld,%d,%d,%.1f,%d\n",
                      (long long)((esp_timer_get_time() - s_csv_start_us) / 1000000),
-                     voltage, current, temp);
+                     voltage, current, temp, soc);
     if (n <= 0 || (size_t)n >= sizeof(line) || s_csv_off + (size_t)n > p->size) {
         ESP_LOGW(TAG, "csv full at %u bytes", (unsigned)s_csv_off);
         s_csv = false;
@@ -302,6 +302,255 @@ static esp_err_t bq_read16(uint8_t reg, uint16_t *out)
     return ESP_OK;
 }
 
+/* One-time capacity correction for the BQ27220. The gauge's factory CEDV
+ * coefficients are left alone; only the 6-byte gauging block is rewritten with
+ * the measured full-charge and design capacities. */
+#define BQ_CMD_CONTROL   0x00
+#define BQ_CMD_FCC       0x12
+#define BQ_CMD_DESIGN    0x3C
+#define BQ_CMD_OP_STATUS 0x3A
+#define BQ_CMD_SELECT    0x3E
+#define BQ_CMD_MAC_SUM   0x60
+#define BQ_DM_CAP_BLOCK  0x929B
+#define BQ_DM_CAP_SIZE   6
+#define BQ_SEC_MASK      0x0006
+#define BQ_SEC_FULL      0x0002
+#define BQ_SEC_SEALED    0x0006
+#define BQ_INITCOMP      0x0020
+#define BQ_CFGUPDATE     0x0400
+
+static esp_err_t bq_write(uint8_t reg, const uint8_t *data, size_t len)
+{
+    uint8_t frame[36];
+    if (len + 1 > sizeof(frame)) return ESP_ERR_INVALID_SIZE;
+    frame[0] = reg;
+    memcpy(&frame[1], data, len);
+    return i2c_master_transmit(s_gauge_dev, frame, len + 1, 100);
+}
+
+static esp_err_t bq_read_bytes(uint8_t reg, uint8_t *data, size_t len)
+{
+    return i2c_master_transmit_receive(s_gauge_dev, &reg, 1, data, len, 100);
+}
+
+static esp_err_t bq_control(uint16_t cmd)
+{
+    uint8_t b[2] = { (uint8_t)(cmd & 0xFF), (uint8_t)(cmd >> 8) };
+    return bq_write(BQ_CMD_CONTROL, b, sizeof(b));
+}
+
+static esp_err_t bq_wait(uint16_t mask, uint16_t value, uint32_t timeout_ms,
+                         const char *what)
+{
+    for (uint32_t waited = 0;; waited += 10) {
+        uint16_t status = 0;
+        esp_err_t e = bq_read16(BQ_CMD_OP_STATUS, &status);
+        if (e != ESP_OK) return e;
+        if ((status & mask) == value) return ESP_OK;
+        if (waited >= timeout_ms) {
+            ESP_LOGE(TAG, "gauge %s timeout st=0x%04x", what, status);
+            return ESP_ERR_TIMEOUT;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+}
+
+static esp_err_t bq_unseal(void)
+{
+    uint16_t status = 0;
+    bq_read16(BQ_CMD_OP_STATUS, &status);
+    uint16_t sec = (status >> 1) & 3;
+    if (sec == 2 || sec == 1) return ESP_OK;
+    for (int i = 0; i < 80; i++) {
+        bq_control(0x0414);
+        vTaskDelay(pdMS_TO_TICKS(10));
+        bq_control(0x3672);
+        vTaskDelay(pdMS_TO_TICKS(10));
+        bq_read16(BQ_CMD_OP_STATUS, &status);
+        sec = (status >> 1) & 3;
+        if (sec == 2 || sec == 1) {
+            ESP_LOGI(TAG, "gauge unsealed");
+            return ESP_OK;
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    ESP_LOGE(TAG, "gauge unseal rejected sec=%u", sec);
+    return ESP_FAIL;
+}
+
+static esp_err_t bq_full_access(void)
+{
+    bq_control(0xFFFF);
+    vTaskDelay(pdMS_TO_TICKS(10));
+    bq_control(0xFFFF);
+    vTaskDelay(pdMS_TO_TICKS(10));
+    return bq_wait(BQ_SEC_MASK, BQ_SEC_FULL, 2000, "full access");
+}
+
+static esp_err_t bq_enter_cfg(void)
+{
+    esp_err_t e = bq_control(0x0090);
+    if (e != ESP_OK) return e;
+    vTaskDelay(pdMS_TO_TICKS(1100));
+    return bq_wait(BQ_CFGUPDATE, BQ_CFGUPDATE, 2000, "config update");
+}
+
+static esp_err_t bq_exit_cfg(void)
+{
+    esp_err_t e = bq_control(0x0092);
+    if (e != ESP_OK) return e;
+    vTaskDelay(pdMS_TO_TICKS(10));
+    return bq_wait(BQ_CFGUPDATE, 0, 2000, "exit config");
+}
+
+static esp_err_t bq_exit_cfg_reinit(void)
+{
+    esp_err_t e = bq_control(0x0091);
+    if (e != ESP_OK) return e;
+    vTaskDelay(pdMS_TO_TICKS(10));
+    return bq_wait(BQ_CFGUPDATE | BQ_INITCOMP, BQ_INITCOMP, 3000, "reinit");
+}
+
+static esp_err_t bq_seal(void)
+{
+    uint16_t status = 0;
+    bq_read16(BQ_CMD_OP_STATUS, &status);
+    if (((status >> 1) & 3) == 3) return ESP_OK;
+    esp_err_t e = bq_control(0x0030);
+    if (e != ESP_OK) return e;
+    vTaskDelay(pdMS_TO_TICKS(10));
+    return bq_wait(BQ_SEC_MASK, BQ_SEC_SEALED, 2000, "seal");
+}
+
+static uint8_t bq_checksum(const uint8_t *data, size_t len)
+{
+    uint8_t sum = 0;
+    for (size_t i = 0; i < len; i++) sum += data[i];
+    return (uint8_t)(0xFF - sum);
+}
+
+static esp_err_t bq_read_dm(uint16_t addr, uint8_t *data, uint8_t size)
+{
+    if (size == 0 || size > 32) return ESP_ERR_INVALID_SIZE;
+    uint8_t sel[2] = { (uint8_t)(addr & 0xFF), (uint8_t)(addr >> 8) };
+    esp_err_t e = bq_write(BQ_CMD_SELECT, sel, sizeof(sel));
+    if (e != ESP_OK) return e;
+    uint8_t buf[36];
+    for (int i = 0; i < 20; i++) {
+        vTaskDelay(pdMS_TO_TICKS(1));
+        e = bq_read_bytes(BQ_CMD_SELECT, buf, 2);
+        if (e != ESP_OK) return e;
+        uint16_t echo = (uint16_t)buf[0] | ((uint16_t)buf[1] << 8);
+        if (echo != addr) continue;
+        e = bq_read_bytes(BQ_CMD_SELECT, buf, (size_t)size + 2);
+        if (e != ESP_OK) return e;
+        echo = (uint16_t)buf[0] | ((uint16_t)buf[1] << 8);
+        if (echo == addr) {
+            memcpy(data, &buf[2], size);
+            return ESP_OK;
+        }
+        e = bq_write(BQ_CMD_SELECT, sel, sizeof(sel));
+        if (e != ESP_OK) return e;
+    }
+    return ESP_ERR_TIMEOUT;
+}
+
+static esp_err_t bq_write_dm(uint16_t addr, const uint8_t *data, uint8_t size)
+{
+    if (size == 0 || size > 32) return ESP_ERR_INVALID_SIZE;
+    uint8_t buf[36];
+    buf[0] = (uint8_t)(addr & 0xFF);
+    buf[1] = (uint8_t)(addr >> 8);
+    memcpy(&buf[2], data, size);
+    esp_err_t e = bq_write(BQ_CMD_SELECT, buf, (size_t)size + 2);
+    if (e != ESP_OK) return e;
+    vTaskDelay(pdMS_TO_TICKS(10));
+    uint8_t commit[2] = { bq_checksum(buf, (size_t)size + 2),
+                          (uint8_t)(size + 4) };
+    e = bq_write(BQ_CMD_MAC_SUM, commit, sizeof(commit));
+    if (e != ESP_OK) return e;
+    vTaskDelay(pdMS_TO_TICKS(10));
+    return ESP_OK;
+}
+
+static void gauge_print_capacity(void)
+{
+    uint16_t std_fcc = 0, std_design = 0, soc = 0, rem = 0, op = 0;
+    bq_read16(BQ_CMD_FCC, &std_fcc);
+    bq_read16(BQ_CMD_DESIGN, &std_design);
+    bq_read16(0x2C, &soc);
+    bq_read16(0x10, &rem);
+    bq_read16(BQ_CMD_OP_STATUS, &op);
+    ESP_LOGI(TAG, "gauge std fcc=%u design=%u soc=%u rem=%u sec=%u",
+             std_fcc, std_design, soc, rem, (unsigned)((op >> 1) & 3));
+}
+
+static esp_err_t gauge_set_capacity(uint16_t fcc, uint16_t design)
+{
+    if (fcc < 500 || fcc > 2000 || design < 500 || design > 2000) {
+        ESP_LOGW(TAG, "capacity out of range");
+        return ESP_ERR_INVALID_ARG;
+    }
+    uint8_t block[BQ_DM_CAP_SIZE];
+    esp_err_t e = bq_read_dm(BQ_DM_CAP_BLOCK, block, sizeof(block));
+    if (e != ESP_OK) {
+        ESP_LOGE(TAG, "capacity read failed: %s", esp_err_to_name(e));
+        return e;
+    }
+    ESP_LOGI(TAG, "capacity before: config=0x%02x%02x fcc=%u design=%u",
+             block[0], block[1], ((unsigned)block[2] << 8) | block[3],
+             ((unsigned)block[4] << 8) | block[5]);
+    uint8_t next[BQ_DM_CAP_SIZE];
+    memcpy(next, block, sizeof(next));
+    next[2] = (uint8_t)(fcc >> 8);
+    next[3] = (uint8_t)(fcc & 0xFF);
+    next[4] = (uint8_t)(design >> 8);
+    next[5] = (uint8_t)(design & 0xFF);
+
+    e = bq_unseal();
+    if (e != ESP_OK) return e;
+    e = bq_full_access();
+    if (e != ESP_OK) {
+        bq_seal();
+        return e;
+    }
+    e = bq_enter_cfg();
+    if (e != ESP_OK) {
+        bq_seal();
+        return e;
+    }
+    e = bq_write_dm(BQ_DM_CAP_BLOCK, next, sizeof(next));
+    if (e != ESP_OK) {
+        ESP_LOGE(TAG, "capacity write failed: %s", esp_err_to_name(e));
+        bq_exit_cfg();
+        bq_seal();
+        return e;
+    }
+    uint8_t check[BQ_DM_CAP_SIZE];
+    e = bq_read_dm(BQ_DM_CAP_BLOCK, check, sizeof(check));
+    if (e != ESP_OK || memcmp(check, next, sizeof(next)) != 0) {
+        ESP_LOGE(TAG, "capacity verify failed");
+        bq_exit_cfg();
+        bq_seal();
+        return ESP_FAIL;
+    }
+    e = bq_exit_cfg_reinit();
+    if (e != ESP_OK) {
+        bq_exit_cfg();
+        bq_seal();
+        return e;
+    }
+    e = bq_seal();
+    if (e != ESP_OK) {
+        ESP_LOGE(TAG, "capacity seal failed: %s", esp_err_to_name(e));
+        return e;
+    }
+    ESP_LOGI(TAG, "capacity written: fcc=%u design=%u", fcc, design);
+    vTaskDelay(pdMS_TO_TICKS(500));
+    gauge_print_capacity();
+    return ESP_OK;
+}
+
 /* A glitched BQ27220 read must not look like a flat cell. Reject zero volts,
  * a nonsensical SOC, or 0-5 % at a healthy pack voltage. */
 static bool gauge_plausible(uint16_t soc, uint16_t volt)
@@ -356,10 +605,10 @@ static void gauge_update(void)
                      (int)soc, (int)volt, ma, (unsigned)status, temp_c,
                      (int)s_gauge.charging, (int)full, (int)dsg);
             if (s_csv) {
-                csv_write((int)volt, ma, temp_c);
+                csv_write((int)volt, ma, temp_c, (int)soc);
                 int64_t elapsed_s = (esp_timer_get_time() - s_csv_start_us) / 1000000;
-                ESP_LOGI(TAG, "CSV,%lld,%d,%d,%.1f", (long long)elapsed_s,
-                         (int)volt, ma, temp_c);
+                ESP_LOGI(TAG, "CSV,%lld,%d,%d,%.1f,%d", (long long)elapsed_s,
+                         (int)volt, ma, temp_c, (int)soc);
             }
         }
     } else {
@@ -1263,6 +1512,22 @@ const char *cue9_handle_line(char *line)
         }
     } else if (strcmp(line, "ALIVE") == 0) {
         /* heartbeat only; the timestamp was advanced above */
+    } else if (strncmp(line, "GAUGE", 5) == 0) {
+        const char *arg = line + 5;
+        while (*arg == ' ') arg++;
+        if (*arg == 0 || strcmp(arg, "READ") == 0) {
+            gauge_print_capacity();
+        } else if (strncmp(arg, "SETCAP ", 7) == 0) {
+            const char *p = arg + 7;
+            long long fcc = 0, design = 0;
+            if (parse_ll(&p, &fcc) && parse_ll(&p, &design)) {
+                gauge_set_capacity((uint16_t)fcc, (uint16_t)design);
+            } else {
+                ESP_LOGW(TAG, "cmd bad gauge setcap");
+            }
+        } else {
+            ESP_LOGW(TAG, "cmd bad gauge %s", arg);
+        }
     } else if (strcmp(line, "CSV DUMP") == 0) {
         csv_dump();
     } else if (strncmp(line, "CSV", 3) == 0) {

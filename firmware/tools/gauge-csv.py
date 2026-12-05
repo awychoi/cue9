@@ -28,7 +28,11 @@ import termios
 import time
 import tty
 
-HEADER = "ElapsedTime,Voltage,Current,Temperature\n"
+HEADER = "ElapsedTime,Voltage,Current,Temperature"
+
+
+def header(with_soc: bool) -> str:
+    return HEADER + (",SOC\n" if with_soc else "\n")
 
 
 def find_port() -> str:
@@ -96,7 +100,7 @@ def start(args, fd: int) -> int:
 def dump(args, fd: int) -> int:
     send(fd, "CSV DUMP")
     out = open(args.out, "w", encoding="utf-8", buffering=1)
-    out.write(HEADER)
+    out.write(header(args.soc))
     started = False
     rows = 0
     deadline = time.time() + 20.0
@@ -136,9 +140,13 @@ def dump(args, fd: int) -> int:
                     voltage = int(fields[1])
                     current = int(fields[2])
                     temperature = float(fields[3])
+                    soc = int(fields[4]) if len(fields) > 4 else 0
                 except ValueError:
                     continue
-                out.write(f"{elapsed},{voltage},{current},{temperature:.1f}\n")
+                if args.soc:
+                    out.write(f"{elapsed},{voltage},{current},{temperature:.1f},{soc}\n")
+                else:
+                    out.write(f"{elapsed},{voltage},{current},{temperature:.1f}\n")
                 rows += 1
     finally:
         out.close()
@@ -166,7 +174,7 @@ def live(args, fd: int) -> int:
                     if out is not None:
                         out.close()
                     out = open(args.out, "w", encoding="utf-8", buffering=1)
-                    out.write(HEADER)
+                    out.write(header(args.soc))
                     started = True
                     rows = 0
                     print(f"started {args.out}", file=sys.stderr)
@@ -187,14 +195,18 @@ def live(args, fd: int) -> int:
                     voltage = int(fields[1])
                     current = int(fields[2])
                     temperature = float(fields[3])
+                    soc = int(fields[4]) if len(fields) > 4 else 0
                 except ValueError:
                     continue
                 if not started:
                     out = open(args.out, "w", encoding="utf-8", buffering=1)
-                    out.write(HEADER)
+                    out.write(header(args.soc))
                     started = True
                     rows = 0
-                out.write(f"{elapsed},{voltage},{current},{temperature:.1f}\n")
+                if args.soc:
+                    out.write(f"{elapsed},{voltage},{current},{temperature:.1f},{soc}\n")
+                else:
+                    out.write(f"{elapsed},{voltage},{current},{temperature:.1f}\n")
                 rows += 1
                 if rows % 10 == 0:
                     print(
@@ -228,6 +240,11 @@ def main() -> int:
         type=int,
         default=3500,
         help="live mode only: stop at or below this voltage (default 3500)",
+    )
+    parser.add_argument(
+        "--soc",
+        action="store_true",
+        help="add the gauge SOC as a fifth column",
     )
     args = parser.parse_args()
 
