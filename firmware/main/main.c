@@ -585,7 +585,10 @@ static void gauge_update(void)
         float temp_c = (temp / 10.0f) - 273.15f;
         bool fc = (status & (1u << 9)) != 0;      /* full-charged detected */
         bool dsg = (status & (1u << 0)) != 0;     /* discharging */
-        bool full = fc || (soc >= 99 && ma <= 20);
+        /* The charger tapers for a long time at 4.16 V. Once the gauge says
+         * 100 % and the cell is at 4.15 V, call it full and drop the bolt even
+         * if the charger is still topping off at a few hundred mA. */
+        bool full = fc || (soc >= 99 && (ma <= 20 || volt >= 4150));
         bool raw_chg = (ma > 20) && !full && !dsg;
         static int chg_count;
         chg_count = raw_chg ? chg_count + 1 : 0;

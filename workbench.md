@@ -9,10 +9,6 @@ logo: brand/decided/final/cue9-lockup-white.svg
 logo_light: brand/decided/final/cue9-lockup.svg
 ---
 
-## How it started
-
-During long coding sessions, I was either babysitting the tab or discovering hours later that an agent had stalled on an approval. I built cue9 so it nudges me only when I'm needed, with a glanceable view if I want to check in.
-
 ## What it is
 
 cue9 pairs a DSH plugin, a Mac app, a raspberry pi host, an ESP32 desk companion, and an iPhone approval pipeline so you can focus on other work while your agents run.
